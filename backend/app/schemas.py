@@ -29,3 +29,21 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class DispatchRetestPayload(BaseModel):
+    gas_id: int
+    indicator: str  # 瓦斯 | 一氧化碳
+
+
+class ScheduleRetestPayload(BaseModel):
+    order_ids: list[int]
+    plan_id: int
+
+
+class RetestReceiptPayload(BaseModel):
+    plan_id: int
+    readings: dict[str, str] = Field(default_factory=dict)
+    conclusion: str | None = None
+    problem: str | None = None
+    operator: str | None = None

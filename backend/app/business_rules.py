@@ -149,6 +149,353 @@ def gas_trigger_inspect_plan(gas_id: int) -> dict[str, Any]:
 
 
 # ===========================================================================
+# Flow 3 扩展：瓦斯/一氧化碳复测派单 → 巡检计划排定 → 巡检记录回执核销
+#
+# 规则要点：
+# 1. 同一点位的瓦斯与一氧化碳分别按各自阈值核定，一条监测记录可命中 0~2 个警情；
+# 2. 只有「已确认」记录且读数真正超阈值的指标才能派单，未确认/正常读数不产生复测；
+# 3. 派单按（监测记录, 指标）幂等，重复提交返回原单，不重复派单；
+# 4. 派单交给巡检计划排定后状态为「已排定」，未排定为「待复测」，均属于待核；
+# 5. 巡检记录按实测回执逐项核销：回执填了哪项实测值就核销哪项，缺哪项就保留哪项；
+# 6. 已复测派单冻结当时的监测依据，后来确认/派单的告警不能回填为已测。
+# ===========================================================================
+
+INDICATOR_GAS = "瓦斯"
+INDICATOR_CO = "一氧化碳"
+RETEST_INDICATORS = (INDICATOR_GAS, INDICATOR_CO)
+RETEST_STATUS_PENDING = "待复测"
+RETEST_STATUS_SCHEDULED = "已排定"
+RETEST_STATUS_DONE = "已复测"
+RETEST_STATUSES = (RETEST_STATUS_PENDING, RETEST_STATUS_SCHEDULED, RETEST_STATUS_DONE)
+
+
+def _to_float(value: Any) -> float:
+    """宽松解析监测读数，无法解析时按 0 处理（与既有阈值检查口径一致）。"""
+    try:
+        return float(str(value).replace("%", "").strip())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def evaluate_gas_indicators(row: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """按现有阈值逐指标核定一条监测记录，只返回命中阈值的指标。
+
+    正常读数不进入结果，因此正常指标不会产生复测警情，也不会清走另一项警情。
+    """
+    gas_val = _to_float(row.get("瓦斯浓度", 0))
+    co_val = _to_float(row.get("一氧化碳", 0))
+    hit: dict[str, dict[str, Any]] = {}
+    if gas_val >= GAS_EMERGENCY_THRESHOLD:
+        hit[INDICATOR_GAS] = {
+            "indicator": INDICATOR_GAS,
+            "alert_level": "emergency",
+            "reading": gas_val,
+            "reading_text": str(row.get("瓦斯浓度", "")),
+            "threshold": GAS_EMERGENCY_THRESHOLD,
+            "unit": "%",
+        }
+    elif gas_val >= GAS_ALERT_THRESHOLD:
+        hit[INDICATOR_GAS] = {
+            "indicator": INDICATOR_GAS,
+            "alert_level": "alert",
+            "reading": gas_val,
+            "reading_text": str(row.get("瓦斯浓度", "")),
+            "threshold": GAS_ALERT_THRESHOLD,
+            "unit": "%",
+        }
+    if co_val >= CO_ALERT_THRESHOLD:
+        hit[INDICATOR_CO] = {
+            "indicator": INDICATOR_CO,
+            "alert_level": "co_alert",
+            "reading": co_val,
+            "reading_text": str(row.get("一氧化碳", "")),
+            "threshold": CO_ALERT_THRESHOLD,
+            "unit": "ppm",
+        }
+    return hit
+
+
+def gas_retest_candidates() -> list[dict[str, Any]]:
+    """列出所有已确认记录中命中阈值、可派复测的指标项。"""
+    candidates: list[dict[str, Any]] = []
+    for row in store.rows("gas_monitor"):
+        if row.get("status") != "已确认":
+            continue
+        for item in evaluate_gas_indicators(row).values():
+            candidates.append({
+                "gas_id": row["id"],
+                "登记编号": row.get("登记编号", ""),
+                "监测位置": row.get("监测位置", ""),
+                "监测时刻": row.get("监测时刻", ""),
+                **item,
+            })
+    return candidates
+
+
+def _find_retest_order(gas_id: int, indicator: str) -> dict[str, Any] | None:
+    for order in store.retest_orders():
+        if order.get("gas_id") == gas_id and order.get("indicator") == indicator:
+            return order
+    return None
+
+
+def dispatch_gas_retest(gas_id: int, indicator: str) -> dict[str, Any]:
+    """对一条已确认监测记录的某个超阈值指标下达复测派单（幂等）。"""
+    gas = store.find("gas_monitor", gas_id)
+    if gas is None:
+        return {"ok": False, "message": f"监测记录 {gas_id} 不存在", "order": None}
+    if gas.get("status") != "已确认":
+        return {"ok": False, "message": "监测记录未确认，未确认记录不产生可排定的复测", "order": None}
+    if indicator not in RETEST_INDICATORS:
+        return {"ok": False, "message": f"复测指标只能是 {RETEST_INDICATORS}", "order": None}
+
+    hit = evaluate_gas_indicators(gas)
+    if indicator not in hit:
+        return {
+            "ok": False,
+            "message": f"监测记录 {gas_id} 的{indicator}读数未达阈值，正常读数不能派复测",
+            "order": None,
+        }
+
+    existing = _find_retest_order(gas_id, indicator)
+    if existing is not None:
+        return {"ok": True, "message": "该预警项已存在复测派单，沿用原单（幂等）", "order": existing}
+
+    item = hit[indicator]
+    orders = store.retest_orders()
+    new_id = max((int(row.get("id", 0)) for row in orders), default=0) + 1
+    order = {
+        "id": new_id,
+        "gas_id": gas_id,
+        "indicator": indicator,
+        "登记编号": gas.get("登记编号", ""),
+        "监测位置": gas.get("监测位置", ""),
+        "监测时刻": gas.get("监测时刻", ""),
+        "alert_level": item["alert_level"],
+        # 派单时刻固化监测依据，之后原记录如何变化都不影响本单
+        "basis_reading": item["reading_text"],
+        "basis_threshold": item["threshold"],
+        "unit": item["unit"],
+        "status": RETEST_STATUS_PENDING,
+        "plan_id": None,
+        "inspect_log_id": None,
+        "retest_reading": None,
+        "retest_conclusion": None,
+        "completed_at": None,
+        "dispatch_note": f"由监测记录 {gas_id}（{gas.get('监测时刻', '')}）{indicator} {item['reading_text']} 触发",
+    }
+    orders.append(order)
+    return {"ok": True, "message": f"已下达复测派单 {new_id}（{indicator}）", "order": order}
+
+
+def list_gas_retest_orders(
+    location: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """瓦斯监测待复测清单：含每项的已派/已排/已测状态与实测回执。"""
+    orders = list(store.retest_orders())
+    if location:
+        orders = [o for o in orders if location.casefold() in str(o.get("监测位置", "")).casefold()]
+    if status:
+        orders = [o for o in orders if o.get("status") == status]
+    summary = {name: sum(1 for o in store.retest_orders() if o.get("status") == name)
+               for name in RETEST_STATUSES}
+    summary["待办合计"] = summary[RETEST_STATUS_PENDING] + summary[RETEST_STATUS_SCHEDULED]
+    return {"count": len(orders), "orders": orders, "summary": summary}
+
+
+def schedule_gas_retest(order_ids: list[int], plan_id: int) -> dict[str, Any]:
+    """把复测派单交给巡检计划排定；同一次复测可挂多个派单项。"""
+    if not order_ids:
+        return {"ok": False, "message": "未选择复测派单", "linked": [], "skipped": [], "missing": []}
+    plan = store.find("inspect_plan", plan_id)
+    if plan is None:
+        return {"ok": False, "message": f"巡检计划 {plan_id} 不存在", "linked": [], "skipped": [], "missing": []}
+    if plan.get("status") == "已撤回":
+        return {"ok": False, "message": "巡检计划已撤回，不能排定复测", "linked": [], "skipped": [], "missing": []}
+
+    linked: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    missing: list[int] = []
+    for oid in dict.fromkeys(order_ids):  # 去重，保持顺序
+        order = next((o for o in store.retest_orders() if int(o.get("id", 0)) == oid), None)
+        if order is None:
+            missing.append(oid)
+            continue
+        if order.get("status") == RETEST_STATUS_DONE:
+            # 已完成复测保留当时依据，不允许改派
+            skipped.append({"id": oid, "reason": "已复测完成，保留原监测依据与回执"})
+            continue
+        old_plan_id = order.get("plan_id")
+        if order.get("status") == RETEST_STATUS_SCHEDULED and old_plan_id == plan_id:
+            skipped.append({"id": oid, "reason": "已在本计划排定（幂等）"})
+            continue
+        if old_plan_id and old_plan_id != plan_id:
+            # 交错排定改派：从旧计划摘除，再挂到新计划
+            old_plan = store.find("inspect_plan", old_plan_id)
+            if old_plan is not None:
+                old_plan["retest_order_ids"] = [
+                    x for x in old_plan.get("retest_order_ids", []) if x != oid
+                ]
+        order["status"] = RETEST_STATUS_SCHEDULED
+        order["plan_id"] = plan_id
+        plan.setdefault("retest_order_ids", [])
+        if oid not in plan["retest_order_ids"]:
+            plan["retest_order_ids"].append(oid)
+        linked.append(oid)
+
+    if linked:
+        note = "复测派单 " + "、".join(str(i) for i in linked) + " 已排定"
+        remark = str(plan.get("备注说明", ""))
+        plan["备注说明"] = f"{remark}；{note}" if remark else note
+    ok = not missing
+    message = f"已排定 {len(linked)} 项复测"
+    if skipped:
+        message += f"，跳过 {len(skipped)} 项"
+    if missing:
+        message += f"，{len(missing)} 项派单不存在"
+    return {"ok": ok, "message": message, "plan": plan, "linked": linked, "skipped": skipped, "missing": missing}
+
+
+def _retest_conclusion(indicator: str, reading: float) -> str:
+    """复测实测值对照原阈值给出单项结论。"""
+    if indicator == INDICATOR_GAS:
+        if reading >= GAS_EMERGENCY_THRESHOLD:
+            return f"瓦斯复测 {reading}% 仍达紧急停产阈值 {GAS_EMERGENCY_THRESHOLD}%"
+        if reading >= GAS_ALERT_THRESHOLD:
+            return f"瓦斯复测 {reading}% 仍达预警阈值 {GAS_ALERT_THRESHOLD}%"
+        return f"瓦斯复测 {reading}% 已低于预警阈值，合格"
+    if reading >= CO_ALERT_THRESHOLD:
+        return f"一氧化碳复测 {reading}ppm 仍达报警阈值 {CO_ALERT_THRESHOLD}ppm"
+    return f"一氧化碳复测 {reading}ppm 已低于报警阈值，合格"
+
+
+def submit_retest_receipt(
+    plan_id: int,
+    readings: dict[str, Any],
+    *,
+    conclusion: str | None = None,
+    problem: str | None = None,
+    operator: str | None = None,
+) -> dict[str, Any]:
+    """巡检记录回填一次复测回执，按回执中实际填写的指标逐项核销派单。"""
+    plan = store.find("inspect_plan", plan_id)
+    if plan is None:
+        return {"ok": False, "message": f"巡检计划 {plan_id} 不存在"}
+    if plan.get("status") == "已撤回":
+        return {"ok": False, "message": "巡检计划已撤回，不能回填复测回执"}
+
+    plan_order_ids = plan.get("retest_order_ids", [])
+    plan_orders = [
+        next((o for o in store.retest_orders() if int(o.get("id", 0)) == oid), None)
+        for oid in plan_order_ids
+    ]
+    plan_orders = [o for o in plan_orders if o is not None]
+    if not plan_orders:
+        return {"ok": False, "message": "该巡检计划没有挂接复测派单，无可回填的复测"}
+
+    pending_orders = [o for o in plan_orders if o.get("status") != RETEST_STATUS_DONE]
+    pending_indicators = {o["indicator"] for o in pending_orders}
+    if not pending_orders:
+        return {"ok": False, "message": "本计划复测项均已核销，不能重复回填"}
+
+    cleaned: dict[str, float] = {}
+    for indicator, raw in (readings or {}).items():
+        if indicator not in RETEST_INDICATORS:
+            return {"ok": False, "message": f"未知复测指标「{indicator}」，回执无效"}
+        if indicator not in pending_indicators:
+            # 不属于本计划待核项（含后来才确认/派单的告警），禁止回填为已测
+            return {"ok": False, "message": f"{indicator}不在本计划待核复测项内，不能回填为已测"}
+        text = str(raw).replace("%", "").strip()
+        try:
+            cleaned[indicator] = float(text)
+        except ValueError:
+            return {"ok": False, "message": f"{indicator}实测值「{raw}」不是有效数值"}
+    if not cleaned:
+        return {"ok": False, "message": "未填写任何实测值，复测回执至少需要一项实测读数"}
+
+    # 生成巡检记录（一次复测一条回执），结论可手工指定，缺省按阈值自动核定
+    conclusions = [_retest_conclusion(ind, val) for ind, val in cleaned.items()]
+    logs = store.rows("inspect_log")
+    new_log_id = max((int(row.get("id", 0)) for row in logs), default=0) + 1
+    still_over = any(
+        (ind == INDICATOR_GAS and val >= GAS_ALERT_THRESHOLD)
+        or (ind == INDICATOR_CO and val >= CO_ALERT_THRESHOLD)
+        for ind, val in cleaned.items()
+    )
+    inspect_log = {
+        "id": new_log_id,
+        "检查点位": plan.get("巡检区域", ""),
+        "检查项目": "、".join(cleaned.keys()) + " 复测",
+        "检查结论": conclusion or ("；".join(conclusions)),
+        "问题描述": problem or ("；".join(conclusions) if still_over else ""),
+        "登记编号": f"LOGR-P{plan_id}-{new_log_id}",
+        "inspect_plan_id": plan_id,
+        "负责人": operator or plan.get("负责人", "安监员"),
+        "生效版本": "v1",
+        "备注说明": f"复测回执，对应派单 {sorted(o['id'] for o in pending_orders if o['indicator'] in cleaned)}",
+        "status": "已确认",
+        "pending": False,
+        "abnormal": still_over,
+        "retest_plan_id": plan_id,
+        "retest_readings": {ind: str(val) for ind, val in cleaned.items()},
+    }
+    logs.append(inspect_log)
+
+    # 逐项核销：回执里有实测值的指标核销，缺回执的指标继续保留待核
+    completed: list[dict[str, Any]] = []
+    for order in pending_orders:
+        indicator = order["indicator"]
+        if indicator not in cleaned:
+            continue
+        reading = cleaned[indicator]
+        order["status"] = RETEST_STATUS_DONE
+        order["inspect_log_id"] = new_log_id
+        order["retest_reading"] = f"{reading}{order.get('unit', '')}"
+        order["retest_conclusion"] = _retest_conclusion(indicator, reading)
+        order["completed_at"] = datetime.now().isoformat(timespec="seconds")
+        completed.append({
+            "id": order["id"], "gas_id": order["gas_id"], "indicator": indicator,
+            "监测位置": order["监测位置"], "retest_reading": order["retest_reading"],
+        })
+
+    remaining = [
+        {"id": o["id"], "gas_id": o["gas_id"], "indicator": o["indicator"],
+         "监测位置": o["监测位置"], "status": o["status"], "plan_id": o.get("plan_id")}
+        for o in pending_orders
+        if o.get("status") != RETEST_STATUS_DONE
+    ]
+    message = f"回执已登记巡检记录 {new_log_id}，核销 {len(completed)} 项"
+    if remaining:
+        message += f"，仍有 {len(remaining)} 项缺实测回执、继续保留待核"
+    return {
+        "ok": True,
+        "message": message,
+        "inspect_log": inspect_log,
+        "completed": completed,
+        "remaining": remaining,
+        "plan_id": plan_id,
+    }
+
+
+def gas_retest_overview(location: str | None = None) -> dict[str, Any]:
+    """待复测清单页用：可派警情 + 派单清单 + 状态汇总。"""
+    orders_view = list_gas_retest_orders(location=location)
+    dispatched = {(o["gas_id"], o["indicator"]) for o in store.retest_orders()}
+    candidates = gas_retest_candidates()
+    if location:
+        candidates = [c for c in candidates
+                      if location.casefold() in str(c["监测位置"]).casefold()]
+    for candidate in candidates:
+        candidate["dispatched"] = (candidate["gas_id"], candidate["indicator"]) in dispatched
+    return {
+        "candidates": candidates,
+        "orders": orders_view["orders"],
+        "summary": orders_view["summary"],
+    }
+
+
+# ===========================================================================
 # Cross-module flow 4: 巡检记录 → 隐患整改
 # ===========================================================================
 

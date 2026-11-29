@@ -4,7 +4,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 
 from app import business_rules as br
-from app.schemas import ActionResult
+from app.schemas import (
+    ActionResult,
+    DispatchRetestPayload,
+    RetestReceiptPayload,
+    ScheduleRetestPayload,
+)
 from app.store import store
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块流程"])
@@ -49,6 +54,45 @@ def gas_thresholds() -> dict:
 def gas_trigger_inspect(gas_id: int) -> dict:
     """瓦斯超阈值时自动生成巡检计划。"""
     return br.gas_trigger_inspect_plan(gas_id)
+
+
+# ---- Flow 3 扩展：瓦斯/一氧化碳复测派单 → 巡检计划 → 巡检记录回执 ----
+
+@router.get("/gas-retest/overview")
+def gas_retest_overview(location: str | None = Query(default=None)) -> dict:
+    """待复测清单：可派警情、已派单及其已派/已排/已测状态。"""
+    return br.gas_retest_overview(location=location)
+
+
+@router.get("/gas-retest/orders")
+def gas_retest_orders(location: str | None = Query(default=None),
+                      status: str | None = Query(default=None)) -> dict:
+    """复测派单清单（瓦斯监测待复测清单）。"""
+    return br.list_gas_retest_orders(location=location, status=status)
+
+
+@router.post("/gas-retest/dispatch")
+def dispatch_gas_retest(payload: DispatchRetestPayload) -> dict:
+    """按同点瓦斯/一氧化碳读数分别核定并下达复测派单（幂等）。"""
+    return br.dispatch_gas_retest(payload.gas_id, payload.indicator.strip())
+
+
+@router.post("/gas-retest/schedule")
+def schedule_gas_retest(payload: ScheduleRetestPayload) -> dict:
+    """把复测派单交给巡检计划排定，支持同一次复测挂多项警情。"""
+    return br.schedule_gas_retest(payload.order_ids, payload.plan_id)
+
+
+@router.post("/gas-retest/receipt")
+def submit_retest_receipt(payload: RetestReceiptPayload) -> dict:
+    """巡检记录回填复测实测回执，按实测项核销、缺项继续保留待核。"""
+    return br.submit_retest_receipt(
+        payload.plan_id,
+        payload.readings,
+        conclusion=payload.conclusion,
+        problem=payload.problem,
+        operator=payload.operator,
+    )
 
 
 # ---- Flow 4: 巡检记录 → 隐患整改 ----

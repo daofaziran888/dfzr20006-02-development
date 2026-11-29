@@ -14,12 +14,23 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 复测派单是瓦斯监测→巡检计划之间的流程单据，不属于18个业务模块，
+        # 单独存放，避免健康检查与模块清单把它计成新业务模块。
+        self._gas_retest_orders: list[dict[str, Any]] = []
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
+
+    def retest_orders(self) -> list[dict[str, Any]]:
+        """瓦斯复测派单流程表（待复测/已排定/已复测）。"""
+        return self._gas_retest_orders
+
+    def reset_retest_orders(self) -> None:
+        """清空复测派单，供测试重置流程状态。"""
+        self._gas_retest_orders = []
 
     def find(self, module: str, entry_id: int) -> dict[str, Any] | None:
         for row in self.rows(module):

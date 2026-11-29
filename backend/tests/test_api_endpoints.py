@@ -192,3 +192,107 @@ class TestExport:
         resp = client.get("/api/mine_register/export")
         assert resp.status_code == 200
         assert "text/csv" in resp.headers["content-type"]
+
+
+class TestGasRetestDispatch:
+    """复测派单：瓦斯监测 → 巡检计划 → 巡检记录回执 → 待复测清单。"""
+
+    def _reset(self):
+        from app.store import store
+        store.reset_retest_orders()
+        import app.seed as seed_module
+        store.rows("gas_monitor")[:] = [
+            dict(row) for row in seed_module.SEED_ROWS["gas_monitor"]
+        ]
+        for plan in store.rows("inspect_plan"):
+            plan.pop("retest_order_ids", None)
+        store.rows("inspect_log")[:] = [
+            row for row in store.rows("inspect_log") if "retest_plan_id" not in row
+        ]
+
+    def test_retest_overview_lists_two_indicators(self):
+        self._reset()
+        resp = client.get("/api/cross/gas-retest/overview")
+        assert resp.status_code == 200
+        data = resp.json()
+        pairs = {(c["gas_id"], c["indicator"]) for c in data["candidates"]}
+        assert (6, "一氧化碳") in pairs
+        assert (7, "瓦斯") in pairs
+
+    def test_dispatch_rejects_unconfirmed_and_normal(self):
+        self._reset()
+        # 未确认记录不产生可排定复测
+        resp = client.post("/api/cross/gas-retest/dispatch",
+                           json={"gas_id": 4, "indicator": "瓦斯"})
+        assert resp.json()["ok"] is False
+        # 正常读数不能派单（记录6的瓦斯正常）
+        resp = client.post("/api/cross/gas-retest/dispatch",
+                           json={"gas_id": 6, "indicator": "瓦斯"})
+        assert resp.json()["ok"] is False
+
+    def test_two_shifts_interleaved_dispatch_schedule_receipt(self):
+        self._reset()
+        # 第一班派 CO，第二班派瓦斯
+        d1 = client.post("/api/cross/gas-retest/dispatch",
+                         json={"gas_id": 6, "indicator": "一氧化碳"}).json()
+        d2 = client.post("/api/cross/gas-retest/dispatch",
+                         json={"gas_id": 7, "indicator": "瓦斯"}).json()
+        assert d1["ok"] and d2["ok"]
+        # 幂等：重复派单返回同一单号
+        again = client.post("/api/cross/gas-retest/dispatch",
+                            json={"gas_id": 6, "indicator": "一氧化碳"}).json()
+        assert again["order"]["id"] == d1["order"]["id"]
+
+        # 交错排定到两个巡检计划
+        s1 = client.post("/api/cross/gas-retest/schedule",
+                         json={"order_ids": [d1["order"]["id"]], "plan_id": 1}).json()
+        s2 = client.post("/api/cross/gas-retest/schedule",
+                         json={"order_ids": [d2["order"]["id"]], "plan_id": 2}).json()
+        assert s1["linked"] == [d1["order"]["id"]]
+        assert s2["linked"] == [d2["order"]["id"]]
+
+        # 回填一次只测 CO 的回执
+        receipt = client.post("/api/cross/gas-retest/receipt",
+                              json={"plan_id": 1, "readings": {"一氧化碳": "12"}}).json()
+        assert receipt["ok"] is True
+        assert [c["indicator"] for c in receipt["completed"]] == ["一氧化碳"]
+        assert receipt["remaining"] == []
+
+        # 待复测清单：CO 已复测，瓦斯仍已排定待核
+        orders = client.get("/api/cross/gas-retest/orders").json()["orders"]
+        co = next(o for o in orders if o["id"] == d1["order"]["id"])
+        gas = next(o for o in orders if o["id"] == d2["order"]["id"])
+        assert co["status"] == "已复测" and co["retest_reading"] == "12.0ppm"
+        assert gas["status"] == "已排定" and gas["retest_reading"] is None
+        # 已复测保留当时监测依据
+        assert co["basis_reading"] == "24"
+        assert co["监测时刻"] == "2026-11-29T08:15:00"
+
+    def test_combined_retest_partial_receipt_keeps_missing_item(self):
+        self._reset()
+        d1 = client.post("/api/cross/gas-retest/dispatch",
+                         json={"gas_id": 6, "indicator": "一氧化碳"}).json()
+        d2 = client.post("/api/cross/gas-retest/dispatch",
+                         json={"gas_id": 7, "indicator": "瓦斯"}).json()
+        # 进入同一次复测
+        client.post("/api/cross/gas-retest/schedule",
+                    json={"order_ids": [d1["order"]["id"], d2["order"]["id"]], "plan_id": 3})
+        receipt = client.post("/api/cross/gas-retest/receipt",
+                              json={"plan_id": 3, "readings": {"一氧化碳": "10"}}).json()
+        assert [c["id"] for c in receipt["completed"]] == [d1["order"]["id"]]
+        assert [r["id"] for r in receipt["remaining"]] == [d2["order"]["id"]]
+        # 缺哪项实测回执就继续保留哪项待核
+        gas_order = client.get(
+            "/api/cross/gas-retest/orders?status=已排定").json()["orders"]
+        assert [o["id"] for o in gas_order] == [d2["order"]["id"]]
+
+    def test_receipt_rejects_indicator_outside_plan(self):
+        self._reset()
+        d1 = client.post("/api/cross/gas-retest/dispatch",
+                         json={"gas_id": 6, "indicator": "一氧化碳"}).json()
+        client.post("/api/cross/gas-retest/schedule",
+                    json={"order_ids": [d1["order"]["id"]], "plan_id": 1})
+        # 瓦斯不在本计划待核项，不能回填为已测
+        resp = client.post("/api/cross/gas-retest/receipt",
+                           json={"plan_id": 1, "readings": {"瓦斯": "0.5%"}})
+        assert resp.json()["ok"] is False
